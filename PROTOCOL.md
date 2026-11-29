@@ -209,6 +209,8 @@ Payload (single-line JSON):
 | **codebuddy** | `~/.codebuddy/settings.json` hooks | same event mapping as claude; needs `/hooks` review when CodeBuddy prompts for external changes |
 | **qoder**   | `~/.qoder/settings.json` hooks     | same event mapping as claude |
 | **qoder-cn** | `~/.qoder-cn/settings.json` hooks | same event mapping as claude |
+| **antigravity** (`agy`) | `~/.gemini/config/hooks.json` hooks | `SessionStart`→waiting/ready, `PreInvocation`→busy/working, `Stop`→waiting (`done` / `error` / `truncated` / `bg` from `terminationReason`/`error`/`fullyIdle`; `continuationActive`→no write) |
+| **opencode** | TS plugin (`~/.config/opencode/plugins/agent-state.ts`) | `chat.message`/`session.status:busy`→busy/working, `permission.asked`/`permission.updated`→waiting/asking, `permission.replied`→busy/working, `session.idle`/`session.status:idle`→waiting/done, `session.error`→waiting (`truncated` / `error` / `done`); child sessions (`parentID`) ignored |
 | **zsh**     | none — `pane_current_command=zsh` ⇒ waiting (tmux fact, exact) | |
 
 Notes on the hook adapters:
@@ -262,7 +264,26 @@ Notes on the hook adapters:
   only reports background-task status (`task.<status>`), which is not an
   attention state.
 - **Subagent events are dropped** (`--guard`) for claude and the three
-  Claude-compatible adapters, see Writer rule 5.
+  Claude-compatible adapters, see Writer rule 5. opencode's plugin does the same
+  by tracking `session.parentID`: a child session's prompts, status and errors
+  never settle the main pane; only its permission prompt is reported (it blocks
+  the user either way).
+- **antigravity has no asking and no SessionEnd.** Its hook enum has
+  `SessionStart`/`PreInvocation`/`PreToolUse`/`PostToolUse`/`PostInvocation`/
+  `Stop` only — no permission event — so a pane parked on an approval prompt
+  reads `busy`. There is no exit event either: quitting `agy` leaves the last
+  state behind and the reader reports `stale` once the shell returns (same
+  cleanup gap as CodeBuddy). The `Stop` payload provides the turn outcome
+  (`terminationReason`, `error`, `fullyIdle`), so `truncated`/`error`/`bg` are
+  deterministic facts, not guesses. Hooks run as a child of the `agy` process in
+  the pane, so ancestry targeting works without a session binding.
+- **opencode is TUI-only.** The plugin runs in the TUI worker process (a child
+  of the pane's `opencode` process) and refuses to load for `run`, `serve`,
+  `attach`, `debug`, …: a shared server cannot prove which pane a turn belongs
+  to. opencode 1.19 emits `permission.asked` (the SDK still names it
+  `permission.updated`); both are handled. Quitting the TUI kills the worker
+  without running exit handlers, so the last state is left behind and reads as
+  `stale` once the shell returns. `@agent-io` is not emitted.
 
 All adapters write the **same** `@agent-state` payload, so the reader is
 tool-agnostic: it just trusts the freshest writer on the pane.

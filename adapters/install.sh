@@ -6,6 +6,11 @@
 #   ~/.codebuddy/settings.json (codebuddy)
 #   ~/.qoder/settings.json     (qoder)
 #   ~/.qoder-cn/settings.json  (qoder-cn)
+#   ~/.gemini/config/hooks.json (antigravity-cli)
+#
+# opencode is plugin-based (no JSON hooks): install.sh links the repo's
+# adapters/opencode/agent-state.ts into ~/.config/opencode/plugins/ where
+# opencode auto-discovers it. Nothing else is written to opencode's config.
 #
 # JSON-based agents: merges the hooks key — existing hooks of other events are
 # preserved; for our events, previous tmux-agent-state entries are replaced
@@ -20,8 +25,10 @@
 #   ./install.sh codebuddy    only codebuddy
 #   ./install.sh qoder        only qoder
 #   ./install.sh qoder-cn     only qoder-cn
+#   ./install.sh antigravity  only antigravity-cli (agy)
+#   ./install.sh opencode     only opencode (plugin link)
 #
-#   ./install.sh --check [claude|codex|kimi|codebuddy|qoder|qoder-cn]
+#   ./install.sh --check [claude|codex|kimi|codebuddy|qoder|qoder-cn|antigravity|opencode]
 #       report whether the installed wiring matches the current templates
 #       (no writes; exit 1 when anything is missing or outdated — re-run
 #       install.sh to upgrade)
@@ -39,6 +46,8 @@ KIMI_TEMPLATE="$REPO_DIR/adapters/kimi-hooks.toml"
 CODEBUDDY_TEMPLATE="$REPO_DIR/adapters/codebuddy-hooks.json"
 QODER_TEMPLATE="$REPO_DIR/adapters/qoder-hooks.json"
 QODER_CN_TEMPLATE="$REPO_DIR/adapters/qoder-cn-hooks.json"
+ANTIGRAVITY_TEMPLATE="$REPO_DIR/adapters/antigravity-hooks.json"
+OPENCODE_PLUGIN="$REPO_DIR/adapters/opencode/agent-state.ts"
 
 install_hooks() {  # $1 target-file $2 template-file $3 agent-name
     local target="$1" template="$2" agent="$3"
@@ -210,6 +219,107 @@ print(f"kimi: up to date (adapter {tmpl_ver})")
 EOF
 }
 
+# antigravity-cli: hooks.json is a map of *named* hooks (not the claude-style
+# {"hooks": {event: [...]}} wrapper). Ours is one named hook, so merging is a
+# single key replacement and every other hook is preserved.
+install_antigravity() {  # $1 target-file $2 template-file
+    local target="$1" template="$2"
+    mkdir -p "$(dirname "$target")"
+    python3 - "$target" "$template" "$AGENT_STATE" <<'EOF'
+import json, sys
+
+target, template, path = sys.argv[1:4]
+try:
+    data = json.load(open(target))
+except FileNotFoundError:
+    data = {}
+except ValueError as e:
+    sys.exit(f"antigravity: {target} exists but is not valid JSON ({e}); refusing to overwrite")
+if not isinstance(data, dict):
+    sys.exit(f"antigravity: {target} is not a JSON object; refusing to overwrite")
+
+new = json.loads(open(template).read().replace("__AGENT_STATE__", path))
+data["tmux-agent-state"] = new["tmux-agent-state"]
+json.dump(data, open(target, "w"), indent=2, ensure_ascii=False)
+print(f"antigravity: wrote hooks -> {target}")
+EOF
+}
+
+check_antigravity() {  # $1 target-file $2 template-file
+    local target="$1" template="$2"
+    python3 - "$target" "$template" "$AGENT_STATE" <<'EOF'
+import json, re, sys
+
+target, template, path = sys.argv[1:4]
+NAME = "tmux-agent-state"
+
+def version(text):
+    found = re.findall(r"--adapter-version (\d+)", text)
+    return f"v{max(map(int, found))}" if found else "unversioned"
+
+template_text = open(template).read()
+tmpl_ver = version(template_text)
+try:
+    data = json.load(open(target))
+except FileNotFoundError:
+    print(f"antigravity: NOT INSTALLED ({target} missing; template is {tmpl_ver})")
+    sys.exit(1)
+except ValueError as e:
+    print(f"antigravity: cannot check, {target} is not valid JSON ({e})")
+    sys.exit(1)
+if not isinstance(data, dict):
+    print(f"antigravity: cannot check, {target} is not a JSON object")
+    sys.exit(1)
+
+new = json.loads(template_text.replace("__AGENT_STATE__", path))
+installed = data.get(NAME)
+if installed != new[NAME]:
+    print(f"antigravity: OUTDATED (installed {version(json.dumps(installed))} -> template {tmpl_ver})"
+          " — re-run install.sh antigravity")
+    sys.exit(1)
+print(f"antigravity: up to date (adapter {tmpl_ver})")
+EOF
+}
+
+# opencode: a plugin file, discovered from the global plugins dir. Link it so
+# `git pull` updates take effect without re-installing. A pre-existing regular
+# file is only replaced when it is byte-identical (never silently clobber a
+# hand-written plugin).
+opencode_plugin_dir() {
+    echo "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins"
+}
+
+install_opencode() {
+    local dir target
+    dir="$(opencode_plugin_dir)"
+    target="$dir/agent-state.ts"
+    mkdir -p "$dir"
+    if [ -e "$target" ] && [ ! -L "$target" ] && ! cmp -s "$target" "$OPENCODE_PLUGIN"; then
+        echo "opencode: $target exists and is not the repo plugin; refusing to overwrite" >&2
+        return 1
+    fi
+    ln -sfn "$OPENCODE_PLUGIN" "$target"
+    echo "opencode: linked plugin -> $target"
+    echo "opencode: restart the TUI to load it."
+}
+
+check_opencode() {
+    local dir target resolved
+    dir="$(opencode_plugin_dir)"
+    target="$dir/agent-state.ts"
+    if [ ! -e "$target" ]; then
+        echo "opencode: NOT INSTALLED ($target missing) — run install.sh opencode"
+        return 1
+    fi
+    resolved="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target")"
+    if [ "$resolved" = "$OPENCODE_PLUGIN" ] || cmp -s "$target" "$OPENCODE_PLUGIN"; then
+        echo "opencode: up to date (plugin linked)"
+        return 0
+    fi
+    echo "opencode: OUTDATED ($target -> $resolved, expected $OPENCODE_PLUGIN) — re-run install.sh opencode"
+    return 1
+}
+
 CHECK=0
 if [ "${1:-}" = "--check" ]; then
     CHECK=1
@@ -226,6 +336,8 @@ step() {  # $1 agent-name; check mode reports drift, install mode rewrites
             codebuddy) check_hooks "$HOME/.codebuddy/settings.json" "$CODEBUDDY_TEMPLATE" "codebuddy" || status=1 ;;
             qoder) check_hooks "$HOME/.qoder/settings.json" "$QODER_TEMPLATE" "qoder" || status=1 ;;
             qoder-cn) check_hooks "$HOME/.qoder-cn/settings.json" "$QODER_CN_TEMPLATE" "qoder-cn" || status=1 ;;
+            antigravity) check_antigravity "$HOME/.gemini/config/hooks.json" "$ANTIGRAVITY_TEMPLATE" || status=1 ;;
+            opencode) check_opencode || status=1 ;;
         esac
         return
     fi
@@ -244,11 +356,16 @@ step() {  # $1 agent-name; check mode reports drift, install mode rewrites
             ;;
         qoder) install_hooks "$HOME/.qoder/settings.json" "$QODER_TEMPLATE" "qoder" ;;
         qoder-cn) install_hooks "$HOME/.qoder-cn/settings.json" "$QODER_CN_TEMPLATE" "qoder-cn" ;;
+        antigravity)
+            install_antigravity "$HOME/.gemini/config/hooks.json" "$ANTIGRAVITY_TEMPLATE"
+            echo "antigravity: hooks are global; restart agy to load them (check /hooks)."
+            ;;
+        opencode) install_opencode ;;
     esac
 }
 
 case "${1:-}" in
-    claude|codex|kimi|codebuddy|qoder|qoder-cn)
+    claude|codex|kimi|codebuddy|qoder|qoder-cn|antigravity|opencode)
         step "$1"
         ;;
     "")
@@ -258,9 +375,11 @@ case "${1:-}" in
         step codebuddy
         step qoder
         step qoder-cn
+        step antigravity
+        step opencode
         ;;
     *)
-        echo "usage: install.sh [--check] [claude|codex|kimi|codebuddy|qoder|qoder-cn]" >&2
+        echo "usage: install.sh [--check] [claude|codex|kimi|codebuddy|qoder|qoder-cn|antigravity|opencode]" >&2
         exit 1
         ;;
 esac

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Integration tests: the hook-based adapter (adapters/agent-state.sh), the
-# JSON/TOML hook templates, and install.sh merge behaviour.
+# JSON/TOML hook templates (claude/codex/kimi/codebuddy/qoder/qoder-cn/
+# antigravity), and install.sh merge/link behaviour for all adapters.
 
 set -euo pipefail
 
@@ -165,7 +166,63 @@ else:
 EOF
 pass "template kimi"
 
-# 5c. adapter payload flags: --guard drops subagent events, --notify only lets
+# 5d. antigravity template: one named hook, flat event lists (no matcher/hooks
+#     wrapper), and the hooks.json stdout contract: every command must print a
+#     JSON object, because agy feeds hook stdout back into the agent loop.
+python3 - "$ROOT_DIR/adapters/antigravity-hooks.json" <<'EOF' || fail "antigravity template check failed"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert set(d) == {"tmux-agent-state"}, d.keys()
+h = d["tmux-agent-state"]
+assert set(h) == {"SessionStart", "PreInvocation", "Stop"}, h.keys()
+for ev, handlers in h.items():
+    assert isinstance(handlers, list) and handlers, f"{ev}: not a flat list"
+    for x in handlers:
+        assert x.get("type") == "command", f"{ev}: only command hooks are supported"
+        cmd = x["command"]
+        assert "__AGENT_STATE__" in cmd, f"{ev}: placeholder missing: {cmd}"
+        assert "--adapter-version 1" in cmd, f"{ev}: version marker missing: {cmd}"
+        assert "printf '{}'" in cmd, f"{ev}: hook must print a JSON object: {cmd}"
+        if ev == "Stop":
+            assert "--agy-stop" in cmd, f"{ev}: stop payload mapping missing: {cmd}"
+        else:
+            assert "--agent agy" in cmd, f"{ev}: wrong agent: {cmd}"
+EOF
+pass "template antigravity"
+
+# 5e. --agy-stop: the antigravity Stop payload decides the detail; a
+#     continuationActive stop means the loop kept going, so nothing is written.
+agy_stop() {  # $1 = Stop payload
+    printf '%s' "$1" | TMUX_STATUS_TMUX="tmux -L $SOCK" TMUX_PANE="$PANE" \
+        TMUX_AGENT_STATE_LOG= bash "$AGENT_STATE" --agy-stop
+}
+run_agent_state "$PANE" --agent agy --state busy --detail working
+agy_stop '{"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"error":""}'
+raw=$(get_state "$PANE")
+echo "$raw" | grep -q '"state":"waiting"' || fail "agy stop: waiting state: $raw"
+echo "$raw" | grep -q '"detail":"done"' || fail "agy clean stop: done: $raw"
+agy_stop '{"terminationReason":"ERROR","error":"boom"}'
+raw=$(get_state "$PANE")
+echo "$raw" | grep -q '"detail":"error"' || fail "agy error stop: $raw"
+agy_stop '{"terminationReason":"MAX_TOKEN_BUDGET_EXCEEDED"}'
+raw=$(get_state "$PANE")
+echo "$raw" | grep -q '"detail":"truncated"' || fail "agy budget stop: $raw"
+agy_stop '{"terminationReason":"USER_CANCELED"}'
+raw=$(get_state "$PANE")
+echo "$raw" | grep -q '"detail":"done"' || fail "agy cancel stop: $raw"
+agy_stop '{"terminationReason":"NO_TOOL_CALL","fullyIdle":false}'
+raw=$(get_state "$PANE")
+echo "$raw" | grep -q '"detail":"bg"' || fail "agy background tasks: $raw"
+run_agent_state "$PANE" --agent agy --state busy --detail working
+agy_stop '{"terminationReason":"NO_TOOL_CALL","continuationActive":true}'
+raw=$(get_state "$PANE")
+echo "$raw" | grep -q '"state":"busy"' || fail "agy continuation must not write: $raw"
+agy_stop 'not json at all'
+raw=$(get_state "$PANE")
+echo "$raw" | grep -q '"detail":"done"' || fail "agy garbage payload should fail open to done: $raw"
+pass "antigravity Stop payload mapping"
+
+# 5f. adapter payload flags: --guard drops subagent events, --notify only lets
 #     needs-input notification types through. Both are driven by the hook JSON
 #     on stdin, so exercise them against a stub tmux that records its calls.
 STUB_DIR="$(mktemp -d)"
@@ -315,6 +372,74 @@ EOF
     echo "$out" | grep -q 'up to date (adapter v1)' || fail "$agent --check: $out"
 done
 pass "codebuddy/qoder/qoder-cn install merge + idempotent + check"
+
+# 6g. antigravity: global hooks.json merge (named hooks), idempotent, checkable
+AGY_CONFIG="$FAKE_HOME/.gemini/config/hooks.json"
+mkdir -p "$(dirname "$AGY_CONFIG")"
+printf '{"other-hook":{"Stop":[{"type":"command","command":"echo keep"}]},"theme":"dark"}' > "$AGY_CONFIG"
+HOME="$FAKE_HOME" bash "$ROOT_DIR/adapters/install.sh" antigravity >/dev/null
+HOME="$FAKE_HOME" bash "$ROOT_DIR/adapters/install.sh" antigravity >/dev/null
+python3 - "$AGY_CONFIG" "$ROOT_DIR" <<'EOF' || fail "antigravity install merge failed"
+import json, sys
+path, root = sys.argv[1:3]
+d = json.load(open(path))
+assert d.get("theme") == "dark" and "other-hook" in d, "unrelated hooks/settings lost"
+ours = d["tmux-agent-state"]
+assert set(ours) == {"SessionStart", "PreInvocation", "Stop"}, set(ours)
+for ev, handlers in ours.items():
+    cmd = handlers[0]["command"]
+    assert "__AGENT_STATE__" not in cmd, f"{ev}: placeholder not replaced"
+    assert "--adapter-version 1" in cmd, f"{ev}: version marker missing"
+    assert "printf '{}'" in cmd, f"{ev}: JSON stdout contract"
+assert "--agy-stop" in ours["Stop"][0]["command"]
+EOF
+out=$(HOME="$FAKE_HOME" bash "$ROOT_DIR/adapters/install.sh" --check antigravity)
+echo "$out" | grep -q 'up to date (adapter v1)' || fail "antigravity --check: $out"
+# drift: wiring without the version marker is reported, not silently accepted
+python3 - "$AGY_CONFIG" <<'EOF'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+for handlers in d["tmux-agent-state"].values():
+    for h in handlers:
+        h["command"] = h["command"].replace(" --adapter-version 1", "")
+json.dump(d, open(p, "w"), indent=2)
+EOF
+if HOME="$FAKE_HOME" bash "$ROOT_DIR/adapters/install.sh" --check antigravity > "$FAKE_HOME/agy-check.out" 2>&1; then
+    fail "antigravity --check should exit 1 on drifted wiring"
+fi
+grep -q 'OUTDATED (installed unversioned -> template v1' "$FAKE_HOME/agy-check.out" \
+    || fail "antigravity drift message: $(cat "$FAKE_HOME/agy-check.out")"
+# invalid JSON is never clobbered
+printf '{invalid json' > "$AGY_CONFIG"
+if HOME="$FAKE_HOME" bash "$ROOT_DIR/adapters/install.sh" antigravity >/dev/null 2>&1; then
+    fail "antigravity install should refuse invalid JSON"
+fi
+[ "$(cat "$AGY_CONFIG")" = '{invalid json' ] || fail "antigravity config modified despite refusal"
+rm -f "$AGY_CONFIG"
+HOME="$FAKE_HOME" bash "$ROOT_DIR/adapters/install.sh" antigravity >/dev/null
+[ -f "$AGY_CONFIG" ] || fail "antigravity install should create hooks.json"
+pass "antigravity install merge + idempotent + check"
+
+# 6h. opencode: plugin symlink in the XDG config dir, checkable, never clobbers
+OC_TARGET="$FAKE_HOME/.config/opencode/plugins/agent-state.ts"
+HOME="$FAKE_HOME" env -u XDG_CONFIG_HOME bash "$ROOT_DIR/adapters/install.sh" opencode >/dev/null
+[ -L "$OC_TARGET" ] || fail "opencode install should link the plugin"
+resolved="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$OC_TARGET")"
+[ "$resolved" = "$ROOT_DIR/adapters/opencode/agent-state.ts" ] || fail "opencode link target: $resolved"
+out=$(HOME="$FAKE_HOME" env -u XDG_CONFIG_HOME bash "$ROOT_DIR/adapters/install.sh" --check opencode)
+echo "$out" | grep -q 'up to date' || fail "opencode --check: $out"
+rm -f "$OC_TARGET"
+if HOME="$FAKE_HOME" env -u XDG_CONFIG_HOME bash "$ROOT_DIR/adapters/install.sh" --check opencode > "$FAKE_HOME/oc-check.out" 2>&1; then
+    fail "opencode --check should fail when the plugin is missing"
+fi
+grep -q 'NOT INSTALLED' "$FAKE_HOME/oc-check.out" || fail "opencode missing message: $(cat "$FAKE_HOME/oc-check.out")"
+printf '// hand-written\n' > "$OC_TARGET"
+if HOME="$FAKE_HOME" env -u XDG_CONFIG_HOME bash "$ROOT_DIR/adapters/install.sh" opencode >/dev/null 2>&1; then
+    fail "opencode install should refuse a foreign plugin file"
+fi
+[ "$(cat "$OC_TARGET")" = '// hand-written' ] || fail "opencode plugin overwritten despite refusal"
+pass "opencode plugin link + check"
 
 # 6b. install.sh kimi: appends a marked block to config.toml, preserves the
 #     user's TOML (existing hooks included), idempotent on re-run

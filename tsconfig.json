@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "strict": true
   },
-  "include": ["adapters/pi/**/*.ts"]
+  "include": ["adapters/pi/**/*.ts", "adapters/opencode/**/*.ts"]
 }

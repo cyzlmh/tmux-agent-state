@@ -3,7 +3,7 @@
 [![test](https://github.com/cyzlmh/tmux-agent-state/actions/workflows/test.yml/badge.svg)](https://github.com/cyzlmh/tmux-agent-state/actions/workflows/test.yml)
 
 Let CLI agents running in tmux panes (pi / claude code / codex / kimi code /
-codebuddy / qoder / qoder-cn) report whether
+codebuddy / qoder / qoder-cn / antigravity-cli (agy) / opencode) report whether
 they are **waiting for user input** or **busy**, so an external visualiser /
 monitor does not have to guess from screen content.
 
@@ -30,13 +30,18 @@ tmux-agent-state/
                        Claude-compatible JSON hook templates (SessionStart/UserPromptSubmit/
                        PreToolUse/PostToolUse/PostToolUseFailure/PermissionRequest/Elicitation/
                        ElicitationResult/Notification/Stop/StopFailure/SessionEnd)
+    antigravity-hooks.json
+                       antigravity-cli hook template (SessionStart/PreInvocation/Stop)
     install.sh         merges hooks into ~/.claude/settings.json, ~/.codex/hooks.json,
                        ~/.kimi-code/config.toml, ~/.codebuddy/settings.json,
-                       ~/.qoder/settings.json and ~/.qoder-cn/settings.json
+                       ~/.qoder/settings.json, ~/.qoder-cn/settings.json and
+                       ~/.gemini/config/hooks.json; links the opencode plugin
     pi/
       agent-state.ts   pi extension (implemented)
       question.ts      optional example: asking reporting for blocking tools
       README.md        how to load + test it
+    opencode/
+      agent-state.ts   opencode plugin (TUI events -> @agent-state)
   statusbar/
     statusbar.tmux        tmux bootstrap (interpolates #{agent_status} + window-status formats)
     scripts/agent_state.py  shared classifier: the PROTOCOL.md reader rules, one module
@@ -78,9 +83,11 @@ tmux run-shell ~/tmux-agent-state/statusbar/statusbar.tmux
 ln -s ~/tmux-agent-state/adapters/pi/agent-state.ts ~/.pi/agent/extensions/agent-state.ts
 # optional: also symlink question.ts for asking reporting (see adapters/pi/README.md)
 
-# 3. hook-based adapters (optional): merge hooks into their configs
+# 3. hook/plugin adapters (optional): merge hooks, link the opencode plugin
 ~/tmux-agent-state/adapters/install.sh          # all, or one of:
-# install.sh claude | codex | kimi | codebuddy | qoder | qoder-cn
+# install.sh claude | codex | kimi | codebuddy | qoder | qoder-cn | antigravity | opencode
+# antigravity: hooks are global (~/.gemini/config/hooks.json); restart agy, check /hooks.
+# opencode: links ~/.config/opencode/plugins/agent-state.ts; restart the TUI.
 # CodeBuddy: review the externally added hooks in /hooks if prompted.
 # Codex shared daemon (0.161+): launch through codex-tmux (native events, no hook trust needed)
 ~/tmux-agent-state/adapters/codex-tmux
@@ -239,6 +246,8 @@ Principles:
 | codebuddy | hooks (`adapters/codebuddy-hooks.json`) | done — `adapters/install.sh codebuddy`; review in `/hooks` if prompted |
 | qoder   | hooks (`adapters/qoder-hooks.json`) | done — `adapters/install.sh qoder` |
 | qoder-cn | hooks (`adapters/qoder-cn-hooks.json`) | done — `adapters/install.sh qoder-cn` |
+| antigravity (agy) | hooks (`adapters/antigravity-hooks.json`) | done (TUI) — `adapters/install.sh antigravity`; no asking/SessionEnd upstream |
+| opencode | plugin (`adapters/opencode/agent-state.ts`) | done (TUI) — `adapters/install.sh opencode`; headless/shared-server modes intentionally untracked |
 | zsh     | none (`pane_current_command` ⇒ waiting, exact) | n/a |
 
 Adapter templates carry a version marker (`--adapter-version N`). It is ignored
@@ -268,6 +277,64 @@ Qoder CN 1.1.81. CodeBuddy 2.184.0 did not emit `SessionEnd` after a
 `--print` / `-p` run, so a one-shot headless invocation can leave its last
 state behind; once its process exits and the shell returns, the reader reports
 that residue as `stale` rather than a live state.
+
+### antigravity-cli (`agy`)
+
+agy ships a native `hooks.json` lifecycle hook system. The template registers
+one named hook (`tmux-agent-state`) with three events: one `PreInvocation` per
+model call and one `Stop` at the end of the turn, a few milliseconds each
+(hooks run synchronously and block the agent loop):
+
+| hook | state |
+| --- | --- |
+| `SessionStart` | `waiting/ready` |
+| `PreInvocation` | `busy/working` |
+| `Stop` | `waiting/done`, `waiting/error`, `waiting/truncated` or `waiting/bg` from the payload |
+
+`Stop` carries the turn's outcome, so the detail is a fact, not a guess:
+`error` on `ERROR`/non-empty `error`, `truncated` on `MAX_*` (stopped before
+finishing), `bg` while `fullyIdle` is false (background tasks still running),
+and `done` for a normal completion or a deliberate `USER_CANCELED`. A stop with
+`continuationActive` means another Stop hook kept the loop alive; the adapter
+writes nothing so the pane stays `busy`.
+
+hooks.json is installed globally (`~/.gemini/config/hooks.json`, agy's
+documented global customization root); the installer replaces only its own
+named hook and preserves everything else. Hooks run as a child of the `agy`
+process in the pane, so pane targeting uses real ancestry (no daemon binding).
+
+Known upstream gaps: agy exposes no permission/`asking` hook, so the pane shows
+`busy` while an approval prompt is open; and there is no `SessionEnd` event, so
+quitting agy leaves the last state behind until the shell returns (`stale`).
+Verified against agy 1.5.20.
+
+### opencode
+
+opencode is plugin-based: `adapters/opencode/agent-state.ts` subscribes to the
+TUI's event bus. The installer links it into
+`~/.config/opencode/plugins/agent-state.ts` (auto-discovered; nothing is
+written to `opencode.json`). TUI only — the plugin refuses to run for
+`run` / `serve` / `attach` / `debug` and friends, because a shared server
+cannot prove which pane a turn belongs to.
+
+| event | state |
+| --- | --- |
+| `chat.message`, `session.status: busy` | `busy/working` |
+| `permission.asked` (1.19) / `permission.updated` (older) | `waiting/asking` |
+| `permission.replied` | `busy/working` (allow and reject both resume the tool loop) |
+| `session.idle`, `session.status: idle` | `waiting/done` |
+| `session.error` | `waiting/truncated` (`MessageOutputLengthError`), `waiting/done` (`MessageAbortedError`) or `waiting/error` |
+
+Failures are kept across the idle that follows them (an errored turn must not
+read as success), a retry clears them, and a new prompt clears them. Child
+sessions (`session.parentID`, e.g. task subagents) never settle the main pane;
+permission prompts are still reported for them because they block the user.
+Repeated `session.status: busy` events are deduped, so only transitions write.
+
+Known gaps: quitting the TUI kills its worker without running exit handlers, so
+the last state is left behind and the reader reports `stale` once the shell
+returns. `@agent-io` is not emitted (the viewer falls back to the scrollback).
+Verified against opencode 1.19.6.
 
 ### Codex shared daemon (0.161+)
 

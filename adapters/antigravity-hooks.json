@@ -1,0 +1,25 @@
+{
+  "tmux-agent-state": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "timeout": 5,
+        "command": "__AGENT_STATE__ --agent agy --state waiting --detail ready --adapter-version 1 >/dev/null; printf '{}'"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "timeout": 5,
+        "command": "__AGENT_STATE__ --agent agy --state busy --detail working --adapter-version 1 >/dev/null; printf '{}'"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "timeout": 5,
+        "command": "__AGENT_STATE__ --agy-stop --adapter-version 1 >/dev/null; printf '{}'"
+      }
+    ]
+  }
+}

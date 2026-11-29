@@ -23,6 +23,13 @@ else
     echo "SKIP: bun not found (needed for the pi extension test)"
 fi
 
+echo "==> unit: opencode plugin state machine"
+if command -v bun >/dev/null 2>&1; then
+    bun "$ROOT_DIR/tests/test-opencode-adapter.ts"
+else
+    echo "SKIP: bun not found (needed for the opencode plugin test)"
+fi
+
 echo "==> integration: TPM entry point on isolated tmux socket"
 "$ROOT_DIR/tests/test-tpm-entry.sh"
 
@@ -32,7 +39,7 @@ echo "==> integration: status segment on isolated tmux socket"
 echo "==> integration: state coloring on isolated tmux socket"
 "$ROOT_DIR/tests/test-colorize.sh"
 
-echo "==> integration: hook-based adapters (claude/codex/kimi/codebuddy/qoder/qoder-cn)"
+echo "==> integration: hook-based adapters (claude/codex/kimi/codebuddy/qoder/qoder-cn/antigravity)"
 "$ROOT_DIR/tests/test-agent.sh"
 
 echo "==> integration: wait primitive on isolated tmux socket"

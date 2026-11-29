@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tmux-agent-state adapter for hook-based agents (claude code / codex / kimi code /
-# codebuddy / qoder / qoder-cn).
+# codebuddy / qoder / qoder-cn / antigravity-cli).
 #
 # Writes the @agent-state pane option from agent lifecycle events, exactly
 # like adapters/pi/agent-state.ts but invoked from shell hooks (see the *-hooks
@@ -14,6 +14,7 @@
 #   agent-state.sh --agent claude --state waiting --detail asking
 #   agent-state.sh --agent claude --state waiting --detail done
 #   agent-state.sh --clear
+#   agent-state.sh --agy-stop          (antigravity Stop hook: reads stdin)
 #
 # Flags:
 #   --guard              read the hook JSON from stdin (non-tty only) and drop
@@ -30,6 +31,13 @@
 #                        Claude-compatible adapters combine this with --guard.
 #   --codex-target       resolve Codex session_id using codex-tmux's binding;
 #                        never trust a shared daemon's inherited TMUX_PANE.
+#   --agy-stop           antigravity-cli Stop hook: the turn is over, so write
+#                        waiting and derive the detail from the hook payload on
+#                        stdin (terminationReason/fullyIdle/error).
+#                        continuationActive means another Stop hook kept the
+#                        loop alive -> write nothing. Runs before the tmux
+#                        no-op check and prints nothing on stdout (the caller
+#                        appends the JSON object the hook contract requires).
 #   --adapter-version N  ignored marker; lets install.sh --check report which
 #                        template version is installed.
 #
@@ -49,6 +57,7 @@ detail=""
 guard=0
 notify=0
 codex_target=0
+agy_stop=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -58,10 +67,11 @@ while [ "$#" -gt 0 ]; do
         --guard) guard=1; shift ;;
         --notify) notify=1; shift ;;
         --codex-target) codex_target=1; shift ;;
+        --agy-stop) agy_stop=1; shift ;;
         --adapter-version) shift 2 ;;
         --clear) state=""; shift ;;
         *)
-            echo "usage: agent-state.sh --agent <name> --state <waiting|busy> [--detail <hint>] [--guard] [--notify] | --clear" >&2
+            echo "usage: agent-state.sh --agent <name> --state <waiting|busy> [--detail <hint>] [--guard] [--notify] | --agy-stop | --clear" >&2
             exit 1
             ;;
     esac
@@ -79,6 +89,49 @@ if [ "$codex_target" = 1 ]; then
         args+=(--clear)
     fi
     exec python3 "$(dirname "$0")/codex.py" hook "${args[@]}"
+fi
+
+# antigravity-cli Stop: the execution loop terminated, so the agent is idle
+# again. The payload distinguishes a clean turn from an unfinished one:
+#   continuationActive   another Stop hook asked the agent to continue; the
+#                        stop was blocked, so the pane stays busy -> no write.
+#   error / ERROR        the run failed            -> detail=error
+#   MAX_*                stopped without finishing  -> detail=truncated
+#   fullyIdle == false   background tasks still run -> detail=bg
+#   else                 normal completion          -> detail=done
+# Fail-open: unreadable/garbage stdin falls back to done (the turn did end).
+if [ "$agy_stop" = 1 ]; then
+    agent="agy"
+    state="waiting"
+    detail="done"
+    if [ ! -t 0 ] && command -v python3 >/dev/null 2>&1; then
+        verdict="$(python3 -c '
+import json, select, sys
+detail = "done"
+try:
+    if select.select([sys.stdin], [], [], 1.0)[0]:
+        data = sys.stdin.read()
+        if data.strip():
+            payload = json.loads(data)
+            if isinstance(payload, dict):
+                if payload.get("continuationActive"):
+                    detail = "drop"
+                elif payload.get("error") or payload.get("terminationReason") == "ERROR":
+                    detail = "error"
+                elif str(payload.get("terminationReason") or "").startswith("MAX_"):
+                    detail = "truncated"
+                elif payload.get("fullyIdle") is False:
+                    detail = "bg"
+except Exception:
+    pass
+print(detail)
+' 2>/dev/null)" || verdict="done"
+        if [ "$verdict" = "drop" ]; then
+            exit 0
+        fi
+        [ -n "$verdict" ] || verdict="done"
+        detail="$verdict"
+    fi
 fi
 
 # Hook payload handling. Both flags need the JSON the agent pipes to hooks on
